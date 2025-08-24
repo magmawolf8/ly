@@ -382,7 +382,8 @@ pub fn main() !void {
     var password = Text.init(allocator, &buffer, true, config.asterisk);
     defer password.deinit();
 
-    var active_input = config.default_input;
+    const show_password_prompt = !config.require_fido2;
+    var active_input = if (show_password_prompt or config.default_input != .password) config.default_input else .login;
     var insert_mode = !config.vi_mode or config.vi_default_mode == .insert;
 
     // Load last saved username and desktop selection, if any
@@ -399,7 +400,7 @@ pub fn main() !void {
                 }
             }
 
-            active_input = .password;
+            if (show_password_prompt) active_input = .password;
         }
 
         if (save.session_index) |session_index| {
@@ -470,6 +471,8 @@ pub fn main() !void {
     var event: termbox.tb_event = undefined;
     var run = true;
     var update = true;
+    var fido_present: bool = safeFido2Present();
+    const FIDO_POLL_MS: i64 = 250;
     var resolution_changed = false;
     var auth_fails: u64 = 0;
 
@@ -595,7 +598,13 @@ pub fn main() !void {
             const label_y = buffer.box_y + buffer.margin_box_v;
 
             buffer.drawLabel(lang.login, label_x, label_y + 4);
-            buffer.drawLabel(lang.password, label_x, label_y + 6);
+            if (show_password_prompt) {
+                buffer.drawLabel(lang.password, label_x, label_y + 6);
+            } else if (fido_present) {
+                buffer.drawLabel(lang.fido2_inst1, label_x, label_y + 6);
+            } else { // key not present
+                buffer.drawLabel(lang.fido2_inst0, label_x, label_y + 6);
+            }
 
             info_line.label.draw();
 
@@ -672,7 +681,7 @@ pub fn main() !void {
 
             session.label.draw();
             login.label.draw();
-            password.draw();
+            if (show_password_prompt) password.draw();
 
             _ = termbox.tb_present();
         }
@@ -691,6 +700,8 @@ pub fn main() !void {
                 animation_timed_out = true;
                 animation.deinit();
             }
+        } else if (config.require_fido2) {
+            timeout = @intCast(FIDO_POLL_MS);
         } else if (config.bigclock != .none and config.clock == null) {
             var tv: interop.system_time.timeval = undefined;
             _ = interop.system_time.gettimeofday(&tv, null);
@@ -704,8 +715,17 @@ pub fn main() !void {
         }
 
         const event_error = if (timeout == -1) termbox.tb_poll_event(&event) else termbox.tb_peek_event(&event, timeout);
+        
+        if (config.require_fido2) {
+            const prev = fido_present;
+            fido_present = safeFido2Present();
 
-        update = timeout != -1;
+            if (fido_present != prev) {
+                update = true;
+            }
+        } else {
+            update = timeout != -1;
+        }
 
         if (event_error < 0 or event.type != termbox.TB_EVENT_KEY) continue;
 
@@ -769,7 +789,7 @@ pub fn main() !void {
                 active_input = switch (active_input) {
                     .info_line => .session,
                     .session => .login,
-                    .login, .password => .password,
+                    .login, .password => if (show_password_prompt) .password else .login,
                 };
                 update = true;
             },
@@ -777,14 +797,14 @@ pub fn main() !void {
                 active_input = switch (active_input) {
                     .info_line => .session,
                     .session => .login,
-                    .login => .password,
+                    .login => if (show_password_prompt) .password else .info_line,
                     .password => .info_line,
                 };
                 update = true;
             },
             termbox.TB_KEY_BACK_TAB => {
                 active_input = switch (active_input) {
-                    .info_line => .password,
+                    .info_line => if (show_password_prompt) .password else .login,
                     .session => .info_line,
                     .login => .session,
                     .password => .login,
@@ -794,7 +814,18 @@ pub fn main() !void {
             termbox.TB_KEY_ENTER => authenticate: {
                 try log_writer.writeAll("authenticating...");
 
-                if (!config.allow_empty_password and password.text.items.len == 0) {
+                if (config.require_fido2 and !fido_present) {
+                    try info_line.addMessage(lang.err_fido2_not_present, config.bg, config.fg);
+                    InfoLine.clearRendered(allocator, buffer) catch |err| {
+                        try info_line.addMessage(lang.err_alloc, config.error_bg, config.error_fg);
+                        try log_writer.print("failed to clear info line: {s}\n", .{@errorName(err)});
+                    };
+                    info_line.label.draw();
+                    _ = termbox.tb_present();
+                    break :authenticate;
+                }
+
+                if (!config.require_fido2 and !config.allow_empty_password and password.text.items.len == 0) {
                     // Let's not log this message for security reasons
                     try info_line.addMessage(lang.err_empty_password, config.error_bg, config.error_fg);
                     InfoLine.clearRendered(allocator, buffer) catch |err| {
@@ -812,6 +843,12 @@ pub fn main() !void {
                     try log_writer.print("failed to clear info line: {s}\n", .{@errorName(err)});
                 };
                 info_line.label.draw();
+
+                // draw lang.fido2_inst2 when authenticating
+                const label_x = buffer.box_x + buffer.margin_box_h;
+                const label_y = buffer.box_y + buffer.margin_box_v;
+                if (config.require_fido2) buffer.drawLabel(lang.fido2_inst2, label_x, label_y + 6);
+
                 _ = termbox.tb_present();
 
                 if (config.save) save_last_settings: {
@@ -834,8 +871,8 @@ pub fn main() !void {
                 {
                     const login_text = try allocator.dupeZ(u8, login.getCurrentUser());
                     defer allocator.free(login_text);
-                    const password_text = try allocator.dupeZ(u8, password.text.items);
-                    defer allocator.free(password_text);
+                    const password_text = if (config.require_fido2) "" else try allocator.dupeZ(u8, password.text.items);
+                    defer if (!config.require_fido2) allocator.free(password_text);
 
                     session_pid = try std.posix.fork();
                     if (session_pid == 0) {
@@ -884,7 +921,7 @@ pub fn main() !void {
                 const auth_err = shared_err.readError();
                 if (auth_err) |err| {
                     auth_fails += 1;
-                    active_input = .password;
+                    if (show_password_prompt) active_input = .password;
 
                     try info_line.addMessage(getAuthErrorMsg(err, lang), config.error_bg, config.error_fg);
                     try log_writer.print("failed to authenticate: {s}\n", .{@errorName(err)});
@@ -1149,4 +1186,34 @@ fn getAuthErrorMsg(err: anyerror, lang: Lang) []const u8 {
         error.PamAbort => lang.err_pam_abort,
         else => @errorName(err),
     };
+}
+
+const fido_dev_info_t = opaque {};
+extern fn fido_init() c_int;
+extern fn fido_dev_info_new(n: usize) ?*fido_dev_info_t;
+extern fn fido_dev_info_free(devlist_ptr: *?*fido_dev_info_t, n: usize) void;
+extern fn fido_dev_info_manifest(devlist: ?*fido_dev_info_t, ilen: usize, olen: *usize) i32;
+
+var fido_inited: bool = false;
+
+pub fn fido2Present() !bool {
+    if (!fido_inited) {
+        if (fido_init() != 0) return error.FidoInitFailed;
+        fido_inited = true;
+    }
+
+    const max: usize = 8;
+    var devlist: ?*fido_dev_info_t = fido_dev_info_new(max);
+    if (devlist == null) return error.OutOfMemory;
+    defer fido_dev_info_free(&devlist, max);
+
+    var count: usize = 0;
+    const rc = fido_dev_info_manifest(devlist, max, &count);
+    if (rc != 0) return error.ManifestFailed;
+
+    return count > 0;
+}
+
+fn safeFido2Present() bool {
+    return fido2Present() catch false;
 }

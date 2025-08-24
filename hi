@@ -1,0 +1,12 @@
+waiting for security key...
+press ENTER to authenticate
+waiting for key response...
+
+Make a wrapper for the fido2 library
+if require fido2, just replace password prompt with fido2 prompt
+prevent authentication without detecting a key
+once key is detected, start authentication
+
+
+when the program first starts, either ENTER or security key detect can trigger PAM authentication.
+after one fail, only ENTER can trigger PAM authentication.
